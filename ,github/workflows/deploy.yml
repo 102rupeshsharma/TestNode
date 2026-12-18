@@ -1,0 +1,114 @@
+# Deploy a Node.js app to a DigitalOcean droplet.
+# Copy this file into the repo as: .github/workflows/deploy-digitalocean.yml
+#
+# Change the 4 values under "env" for each app.
+# Repo secrets needed: SSH_HOST, SSH_USER (deploy), SSH_PASSWORD
+ 
+name: Deploy Node.js to DigitalOcean
+ 
+on:
+  push:
+    branches: [main]        # branch that deploys
+  workflow_dispatch:        # "Run workflow" button in GitHub
+ 
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+ 
+env:
+  APP_NAME: NodeTest     # folder in /var/www/apps and systemd service name
+  NODE_VERSION: "22"        # same major version as on the droplet
+  BUILD_DIR: "."            # folder to ship ("." = whole repo after build)
+  KEEP_RELEASES: "5"        # old releases kept for rollback
+ 
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+ 
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+ 
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+ 
+      # Runs "npm run build" only if package.json has a build script (TypeScript, Nest, etc.)
+      - name: Build
+        run: npm run build --if-present
+ 
+      - name: Remove dev dependencies
+        run: npm prune --omit=dev
+ 
+      - name: Pack release
+        run: |
+          tar --exclude=./.git --exclude=./.github --exclude=./.env \
+              -czf /tmp/release.tgz -C "$BUILD_DIR" .
+          mv /tmp/release.tgz ./release.tgz
+          ls -lh release.tgz
+ 
+      - name: Upload release to droplet
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          password: ${{ secrets.SSH_PASSWORD }}
+          source: release.tgz
+          target: /tmp/${{ env.APP_NAME }}-upload
+ 
+      - name: Activate release
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          APP_NAME: ${{ env.APP_NAME }}
+          KEEP_RELEASES: ${{ env.KEEP_RELEASES }}
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          password: ${{ secrets.SSH_PASSWORD }}
+          envs: APP_NAME,KEEP_RELEASES
+          script: |
+            set -e
+            APP_DIR=/var/www/apps/$APP_NAME
+            TS=$(date +%Y%m%d%H%M%S)
+            REL=$APP_DIR/releases/$TS
+            UPLOAD=/tmp/$APP_NAME-upload
+ 
+            # 1. Unpack the new release
+            mkdir -p "$REL"
+            tar -xzf "$UPLOAD/release.tgz" -C "$REL"
+            rm -rf "$UPLOAD"
+ 
+            # 2. Link the shared .env into the release
+            ln -sfn "$APP_DIR/shared/.env" "$REL/.env"
+ 
+            # 3. Switch "current" to the new release (remember the old one)
+            PREV=$(readlink -f "$APP_DIR/current" || true)
+            ln -sfn "$REL" "$APP_DIR/current"
+ 
+            # 4. Restart the app and check it stays up
+            sudo /usr/bin/systemctl restart "$APP_NAME"
+            sleep 5
+            if ! systemctl is-active --quiet "$APP_NAME"; then
+              echo "App failed to start. Last log lines:"
+              journalctl -u "$APP_NAME" -n 50 --no-pager || true
+              if [ -n "$PREV" ] && [ -d "$PREV" ]; then
+                echo "Rolling back to $PREV"
+                ln -sfn "$PREV" "$APP_DIR/current"
+                sudo /usr/bin/systemctl restart "$APP_NAME"
+              fi
+              exit 1
+            fi
+ 
+            # 5. Keep only the newest releases
+            cd "$APP_DIR/releases"
+            ls -1t | tail -n +$((KEEP_RELEASES + 1)) | xargs -r rm -rf
+ 
+            echo "Deployed $APP_NAME release $TS"
